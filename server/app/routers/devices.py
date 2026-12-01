@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..db import get_db
-from ..models import ROLES, AdminUser, AuditLog, Device, DeviceCommand, DeviceGroup, utcnow
+from ..models import (ROLES, AdminUser, AuditLog, Device, DeviceCommand, DeviceEvent, DeviceGroup,
+                      utcnow)
 from ..security import audit, require_role
 from ..serializers import device_out, group_out, iso
 
@@ -20,6 +21,20 @@ router = APIRouter(prefix="/api", tags=["devices"])
 ALLOWED_COMMANDS = {"refresh_inventory", "send_message", "lock", "reboot", "shutdown", "run_script"}
 # Powerful/destructive actions that require admin role (not just technician).
 SENSITIVE_COMMANDS = {"reboot", "shutdown", "run_script"}
+
+
+def power_state(events) -> str:
+    """Latest power event, so the UI can tell 'shut down' from 'stopped checking in'.
+
+    A `startup` that follows no `shutdown` means the machine lost power or crashed —
+    the agent never got the chance to say goodbye.
+    """
+    for e in events:  # newest first
+        if e.event == "shutdown":
+            return "off"
+        if e.event in ("startup", "enrolled"):
+            return "on"
+    return "unknown"
 
 
 class DeviceUpdate(BaseModel):
@@ -106,6 +121,10 @@ def get_device(device_id: str, db: Session = Depends(get_db), _=Depends(require_
     logs = db.scalars(select(AuditLog).where(AuditLog.target_type == "device", AuditLog.target_id == d.id)
                       .order_by(AuditLog.at.desc()).limit(20))
     out["activity"] = [{"at": iso(a.at), "actor": a.actor, "action": a.action, "details": a.details} for a in logs]
+    events = list(db.scalars(select(DeviceEvent).where(DeviceEvent.device_id == d.id)
+                             .order_by(DeviceEvent.at.desc()).limit(30)))
+    out["events"] = [{"at": iso(e.at), "event": e.event, "detail": e.detail} for e in events]
+    out["power_state"] = power_state(events)
     return out
 
 

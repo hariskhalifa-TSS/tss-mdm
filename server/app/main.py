@@ -61,9 +61,42 @@ def bootstrap_super_admin():
             log.warning("Super admin created: %s  (temporary password written to %s)", settings.SUPERADMIN_EMAIL, f)
 
 
+def ensure_columns():
+    """Add columns that exist on the models but not yet in the database.
+
+    create_all() creates missing *tables* but never missing *columns*, and this project
+    has no Alembic. Safe to run on every boot: it only touches what isn't there, and it
+    refuses any column that would be NOT NULL without a server default, since that can't
+    be added to a table that already has rows.
+    """
+    from sqlalchemy import inspect
+    from sqlalchemy.schema import CreateColumn
+
+    insp = inspect(engine)
+    for table in Base.metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            continue  # create_all() will build it from scratch
+        have = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in have:
+                continue
+            if not col.nullable and col.server_default is None:
+                log.error("cannot add %s.%s automatically: NOT NULL with no server default",
+                          table.name, col.name)
+                continue
+            ddl = CreateColumn(col).compile(dialect=engine.dialect)
+            try:
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(f'ALTER TABLE "{table.name}" ADD COLUMN {ddl}')
+                log.warning("added column %s.%s", table.name, col.name)
+            except Exception as e:  # one bad column must not stop the rest
+                log.error("could not add %s.%s: %s", table.name, col.name, e)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
+    ensure_columns()
     bootstrap_super_admin()
     yield
 

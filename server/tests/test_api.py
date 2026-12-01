@@ -286,3 +286,78 @@ def test_audit_log_records_actions(client, su):
     for a in ("auth.login", "auth.password_changed", "user.created", "device.enrolled", "device.retired",
               "enrollment.token_revoked", "auth.locked"):
         assert a in actions, a
+
+
+def test_device_events_and_shutdown_notification(client, su):
+    """The device tells the server it is going down, rather than just going quiet."""
+    t = client.post("/api/enrollment/tokens", headers=su, json={"name": "power"}).json()
+    dev = client.post("/api/agent/enroll", json={"token": t["token"], "platform": "windows",
+                                                 "inventory": {"hardware_id": "power-pc"}}).json()
+    auth = {"Authorization": f"Device {dev['device_id']}:{dev['device_secret']}"}
+
+    # Enrolling is itself the first event on the device's timeline.
+    d = client.get(f"/api/devices/{dev['device_id']}", headers=su).json()
+    assert [e["event"] for e in d["events"]] == ["enrolled"]
+    assert d["power_state"] == "on"
+
+    assert client.post("/api/agent/event", headers=auth,
+                       json={"event": "startup", "detail": "agent 1.0.0"}).status_code == 201
+    assert client.post("/api/agent/event", headers=auth,
+                       json={"event": "shutdown", "detail": "reported by agent"}).status_code == 201
+
+    d = client.get(f"/api/devices/{dev['device_id']}", headers=su).json()
+    assert [e["event"] for e in d["events"]] == ["shutdown", "startup", "enrolled"]
+    assert d["power_state"] == "off"          # the device said so; not inferred from silence
+    assert d["events"][0]["detail"] == "reported by agent"
+
+    # Coming back up flips it, and the shutdown stays on the record.
+    client.post("/api/agent/event", headers=auth, json={"event": "startup"})
+    assert client.get(f"/api/devices/{dev['device_id']}", headers=su).json()["power_state"] == "on"
+
+    # Only known events, and only from an authenticated device.
+    assert client.post("/api/agent/event", headers=auth, json={"event": "pwned"}).status_code == 400
+    assert client.post("/api/agent/event", json={"event": "shutdown"}).status_code == 401
+
+
+def test_two_way_communication(client, su):
+    """Server -> device and device -> server, over the same check-in connection."""
+    t = client.post("/api/enrollment/tokens", headers=su, json={"name": "2way"}).json()
+    dev = client.post("/api/agent/enroll", json={"token": t["token"], "platform": "windows",
+                                                 "inventory": {"hardware_id": "2way-pc"}}).json()
+    auth = {"Authorization": f"Device {dev['device_id']}:{dev['device_secret']}"}
+
+    # 1. Device -> server: inventory the admin can immediately read back.
+    client.post("/api/agent/checkin", headers=auth, json={"inventory": {
+        "logged_in_user": "TSS\\kashif", "is_encrypted": True, "mac_address": "AA:BB:CC:DD:EE:FF",
+        "wifi_ssid": "TSS-Office", "installed_apps": [{"name": "Chrome", "version": "131.0"}]}})
+    d = client.get(f"/api/devices/{dev['device_id']}", headers=su).json()
+    assert d["logged_in_user"] == "TSS\\kashif" and d["is_encrypted"] is True
+    assert d["mac_address"] == "AA:BB:CC:DD:EE:FF" and d["wifi_ssid"] == "TSS-Office"
+    assert d["installed_apps"][0]["name"] == "Chrome"
+
+    # 2. Server -> device: an admin queues work, the device receives it on check-in.
+    cmd = client.post(f"/api/devices/{dev['device_id']}/commands", headers=su,
+                      json={"command": "lock"}).json()
+    got = client.post("/api/agent/checkin", headers=auth, json={}).json()
+    assert [c["id"] for c in got["commands"]] == [cmd["id"]]
+
+    # 3. Device -> server again: the result of that work closes the loop.
+    client.post("/api/agent/checkin", headers=auth, json={
+        "command_results": [{"id": cmd["id"], "status": "succeeded", "result": "locked"}]})
+    d = client.get(f"/api/devices/{dev['device_id']}", headers=su).json()
+    assert d["commands"][0]["status"] == "succeeded" and d["commands"][0]["result"] == "locked"
+
+    # The same command is not handed out twice.
+    assert client.post("/api/agent/checkin", headers=auth, json={}).json()["commands"] == []
+
+
+def test_dashboard_encryption_alert_can_actually_fire(client, su):
+    """The unencrypted alert was dead before the agent reported is_encrypted."""
+    t = client.post("/api/enrollment/tokens", headers=su, json={"name": "enc"}).json()
+    dev = client.post("/api/agent/enroll", json={"token": t["token"], "platform": "windows",
+                                                 "inventory": {"hardware_id": "enc-pc",
+                                                               "is_encrypted": False}}).json()
+    assert client.get("/api/dashboard", headers=su).json()["alerts"]["unencrypted"] >= 1
+    auth = {"Authorization": f"Device {dev['device_id']}:{dev['device_secret']}"}
+    client.post("/api/agent/checkin", headers=auth, json={"inventory": {"is_encrypted": True}})
+    assert client.get(f"/api/devices/{dev['device_id']}", headers=su).json()["is_encrypted"] is True

@@ -43,6 +43,22 @@
   const yesno = (v, good = true) => v == null ? '<span class="muted">Unknown</span>' : `<span class="badge ${v === good ? "ok" : "bad"}">${v ? "Yes" : "No"}</span>`;
   const onlineBadge = (d) => d.status === "retired" ? '<span class="badge">Retired</span>'
     : d.online ? '<span class="badge ok"><span class="dot"></span>Online</span>' : '<span class="badge"><span class="dot"></span>Offline</span>';
+  // Power state comes from what the device itself reported, so "shut down" reads
+  // differently from "stopped checking in".
+  const powerBadge = (d) => d.power_state === "on" ? '<span class="badge ok">Powered on</span>'
+    : d.power_state === "off" ? '<span class="badge">Shut down</span>' : "";
+
+  // A startup with no shutdown before it means the machine lost power or crashed.
+  function uncleanStarts(events) {
+    const flagged = new Set();
+    for (let i = 0; i < events.length; i++) {
+      if (events[i].event !== "startup") continue;
+      const prev = events[i + 1]; // newest-first, so this is the event before it
+      if (prev && prev.event !== "shutdown" && prev.event !== "restart") flagged.add(i);
+    }
+    return flagged;
+  }
+
   const battery = (v) => v == null ? "—" : `<span class="badge ${v < 20 ? "bad" : v < 50 ? "warn" : "ok"}">${Math.round(v)}%</span>`;
   function modal(html) { $("#modal-box").innerHTML = html; $("#modal").classList.remove("hidden"); return $("#modal-box"); }
   function closeModal() { $("#modal").classList.add("hidden"); $("#modal-box").innerHTML = ""; }
@@ -185,13 +201,14 @@
     ].join("");
     const page = shell("devices", d.name, actions);
     const used = d.storage_total_gb && d.storage_free_gb != null ? ((d.storage_total_gb - d.storage_free_gb) / d.storage_total_gb) * 100 : null;
-    page.innerHTML = `<p><a href="#/devices">‹ All devices</a> &nbsp; ${onlineBadge(d)} <span class="muted">Last seen ${ago(d.last_seen_at)}</span></p>
-      <div class="tabs"><button class="active" data-tab="overview">Overview</button><button data-tab="apps">Apps (${d.installed_apps.length})</button><button data-tab="commands">Commands</button><button data-tab="activity">Activity</button></div>
+    page.innerHTML = `<p><a href="#/devices">‹ All devices</a> &nbsp; ${onlineBadge(d)} ${powerBadge(d)} <span class="muted">Last seen ${ago(d.last_seen_at)}</span></p>
+      <div class="tabs"><button class="active" data-tab="overview">Overview</button><button data-tab="apps">Apps (${d.installed_apps.length})</button><button data-tab="commands">Commands</button><button data-tab="events">Events (${d.events.length})</button><button data-tab="activity">Activity</button></div>
       <div data-pane="overview"><div class="grid g2">
         <div class="card"><h2>Device</h2><dl class="kv"><dt>Platform</dt><dd>${ICON[d.platform] || ""} ${PLATFORMS[d.platform] || esc(d.platform)} ${esc(d.os_version)}</dd>
           <dt>Manufacturer</dt><dd>${esc(d.manufacturer || "—")}</dd><dt>Model</dt><dd>${esc(d.model || "—")}</dd>
           <dt>Serial number</dt><dd class="mono">${esc(d.serial_number || "—")}</dd><dt>Hardware ID</dt><dd class="mono">${esc(d.hardware_id || "—")}</dd>
-          ${d.imei ? `<dt>IMEI</dt><dd class="mono">${esc(d.imei)}</dd>` : ""}<dt>Device ID</dt><dd class="mono">${esc(d.id)}</dd><dt>Agent</dt><dd>${esc(d.agent_version || "—")}</dd></dl></div>
+          ${d.imei ? `<dt>IMEI</dt><dd class="mono">${esc(d.imei)}</dd>` : ""}<dt>Device ID</dt><dd class="mono">${esc(d.id)}</dd><dt>Agent</dt><dd>${esc(d.agent_version || "—")}</dd>
+          <dt>Signed in</dt><dd>${esc(d.logged_in_user || "—")}</dd><dt>Last boot</dt><dd>${d.last_boot_at ? dt(d.last_boot_at) : "—"}</dd></dl></div>
         <div class="card"><h2>Assignment</h2><dl class="kv"><dt>Assigned user</dt><dd>${esc(d.assigned_user || "—")}</dd><dt>Group</dt><dd>${esc(d.group_name || "—")}</dd>
           <dt>Ownership</dt><dd>${d.ownership === "byod" ? "BYOD (personal)" : "Corporate"}</dd><dt>Status</dt><dd>${esc(d.status)}</dd>
           <dt>Enrolled</dt><dd>${dt(d.enrolled_at)}</dd><dt>Notes</dt><dd>${esc(d.notes || "—")}</dd></dl></div>
@@ -206,6 +223,7 @@
       </div></div>
       <div data-pane="apps" class="hidden card">${d.installed_apps.length ? `<input id="appq" placeholder="Search apps" style="margin-bottom:10px"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Version</th><th>Identifier / publisher</th></tr></thead><tbody id="apps">${d.installed_apps.map((a) => `<tr><td>${esc(a.name)}</td><td>${esc(a.version || "")}</td><td class="muted">${esc(a.id || a.publisher || "")}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">The agent hasn\'t reported installed apps.</div>'}</div>
       <div data-pane="commands" class="hidden card">${d.commands.length ? `<div class="table-wrap"><table><thead><tr><th>Command</th><th>Status</th><th>By</th><th>Queued</th><th>Result</th></tr></thead><tbody>${d.commands.map((c) => `<tr><td>${esc(c.command)}</td><td><span class="badge ${c.status === "succeeded" ? "ok" : c.status === "failed" ? "bad" : "warn"}">${esc(c.status)}</span></td><td>${esc(c.created_by)}</td><td>${dt(c.created_at)}</td><td class="muted">${esc(c.result)}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">No commands sent to this device yet.</div>'}</div>
+      <div data-pane="events" class="hidden card">${d.events.length ? `<table><tbody>${(() => { const bad = uncleanStarts(d.events); return d.events.map((e, i) => `<tr><td>${dt(e.at)}</td><td><b>${esc(e.event)}</b></td><td class="muted">${esc(e.detail || "")}${bad.has(i) ? ' <span class="badge warn">no shutdown reported \u2014 power loss or crash</span>' : ""}</td></tr>`).join(""); })()}</tbody></table>` : '<div class="empty">No power events reported yet.</div>'}</div>
       <div data-pane="activity" class="hidden card">${d.activity.length ? `<table><tbody>${d.activity.map((a) => `<tr><td>${dt(a.at)}</td><td><b>${esc(a.action)}</b></td><td>${esc(a.actor)}</td></tr>`).join("")}</tbody></table>` : '<div class="empty">No activity.</div>'}</div>`;
     $$(".tabs button").forEach((b) => (b.onclick = () => { $$(".tabs button").forEach((x) => x.classList.toggle("active", x === b)); $$("[data-pane]").forEach((p) => p.classList.toggle("hidden", p.dataset.pane !== b.dataset.tab)); }));
     if ($("#appq")) $("#appq").oninput = (e) => { const q = e.target.value.toLowerCase(); $$("#apps tr").forEach((tr) => (tr.style.display = tr.textContent.toLowerCase().includes(q) ? "" : "none")); };
