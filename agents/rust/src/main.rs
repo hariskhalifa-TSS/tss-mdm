@@ -132,7 +132,7 @@ fn collect_hw_facts() -> HwFacts {
               $c=Get-CimInstance Win32_ComputerSystem;\
               $b=Get-CimInstance Win32_BIOS;\
               Write-Output \"$($p.UUID)|$($b.SerialNumber)|$($c.Manufacturer)|$($c.Model)\"";
-    let (_, out) = run("powershell.exe",
+    let out = run_out("powershell.exe",
         &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps]);
     let parts: Vec<String> = out.trim().split('|').map(|s| s.trim().to_string()).collect();
     let get = |i: usize| parts.get(i).cloned().unwrap_or_default();
@@ -140,7 +140,7 @@ fn collect_hw_facts() -> HwFacts {
     let mut hardware_id = get(0);
     if !usable_id(&hardware_id) {
         // Fall back to the Windows machine GUID, which is always present.
-        let (_, reg) = run("reg.exe",
+        let reg = run_out("reg.exe",
             &["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"]);
         hardware_id = reg
             .lines()
@@ -154,7 +154,7 @@ fn collect_hw_facts() -> HwFacts {
 
 #[cfg(target_os = "macos")]
 fn collect_hw_facts() -> HwFacts {
-    let (_, out) = run("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"]);
+    let out = run_out("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"]);
     let field = |key: &str| -> String {
         out.lines()
             .find(|l| l.contains(key))
@@ -162,7 +162,7 @@ fn collect_hw_facts() -> HwFacts {
             .map(|v| v.trim().trim_matches('"').to_string())
             .unwrap_or_default()
     };
-    let (_, model) = run("sysctl", &["-n", "hw.model"]);
+    let model = run_out("sysctl", &["-n", "hw.model"]);
     let uuid = field("IOPlatformUUID");
     let serial = field("IOPlatformSerialNumber");
     HwFacts {
@@ -211,7 +211,7 @@ elseif((manage-bde -status $env:SystemDrive) -match 'Protection On'){ $enc='1' }
 $nic=Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and -not $_.Virtual} | Select-Object -First 1
 $ssid=(netsh wlan show interfaces | Select-String '^\s*SSID\s*:\s*(.+)$').Matches.Groups[1].Value
 Write-Output "$($cs.UserName)|$($os.LastBootUpTime.ToUniversalTime().ToString('o'))|$enc|$($nic.MacAddress)|$ssid""#;
-    let (_, out) = run("powershell.exe",
+    let out = run_out("powershell.exe",
         &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps]);
     let f: Vec<String> = out.trim().split('|').map(|x| x.trim().to_string()).collect();
     let get = |i: usize| f.get(i).cloned().unwrap_or_default();
@@ -226,7 +226,7 @@ Write-Output "$($cs.UserName)|$($os.LastBootUpTime.ToUniversalTime().ToString('o
 
 #[cfg(not(windows))]
 fn collect_live_facts() -> LiveFacts {
-    let (_, user) = run("sh", &["-c", "stat -f%Su /dev/console 2>/dev/null || who | head -1 | cut -d' ' -f1"]);
+    let user = run_out("sh", &["-c", "stat -f%Su /dev/console 2>/dev/null || who | head -1 | cut -d' ' -f1"]);
     LiveFacts { logged_in_user: user.trim().to_string(), ..Default::default() }
 }
 
@@ -241,11 +241,8 @@ Get-ItemProperty $keys | Where-Object {$_.DisplayName -and -not $_.SystemCompone
   Select-Object @{n='name';e={$_.DisplayName}},@{n='version';e={[string]$_.DisplayVersion}},
                 @{n='publisher';e={[string]$_.Publisher}} |
   Sort-Object name -Unique | Select-Object -First 400 | ConvertTo-Json -Compress"#;
-    let (ok, out) = run("powershell.exe",
+    let out = run_out("powershell.exe",
         &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps]);
-    if !ok {
-        return None;
-    }
     match serde_json::from_str::<Value>(out.trim()) {
         // A single installed app comes back as an object, not an array.
         Ok(v) if v.is_array() => Some(v),
@@ -257,6 +254,16 @@ Get-ItemProperty $keys | Where-Object {$_.DisplayName -and -not $_.SystemCompone
 #[cfg(not(windows))]
 fn collect_apps() -> Option<Value> {
     None
+}
+
+/// `YYYY-MM-DDT...` and nothing stranger.
+fn looks_like_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 19
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
 }
 
 // ---------------- inventory ----------------
@@ -303,7 +310,9 @@ fn collect_inventory(full: bool, with_apps: bool) -> Value {
     if !live.logged_in_user.is_empty() {
         inv["logged_in_user"] = json!(live.logged_in_user);
     }
-    if !live.last_boot_at.is_empty() {
+    // Belt and braces with the server's lenient parsing: don't put something on the
+    // wire that isn't at least shaped like an ISO timestamp.
+    if looks_like_timestamp(&live.last_boot_at) {
         inv["last_boot_at"] = json!(live.last_boot_at);
     }
     if let Some(enc) = live.is_encrypted {
@@ -448,6 +457,21 @@ fn run(cmd: &str, args: &[&str]) -> (bool, String) {
         }
         Err(e) => (false, format!("{e}")),
     }
+}
+
+/// Like `run`, but stdout only. The collectors below parse their output positionally
+/// or as JSON, and a single stray warning on stderr would corrupt that silently.
+fn run_out(cmd: &str, args: &[&str]) -> String {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
 }
 
 fn execute(cmd: &Value) -> Value {

@@ -1,6 +1,6 @@
 """Endpoints called by device agents (not by admins)."""
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -22,7 +22,7 @@ INVENTORY_FIELDS = {
     "name", "os_version", "manufacturer", "model", "serial_number", "hardware_id", "imei", "agent_version",
     "battery_level", "is_charging", "storage_total_gb", "storage_free_gb", "ram_total_gb", "cpu", "ip_address",
     "mac_address", "wifi_ssid", "latitude", "longitude", "is_encrypted", "passcode_set", "is_rooted",
-    "logged_in_user", "last_boot_at",
+    "logged_in_user",
 }
 
 
@@ -50,8 +50,8 @@ class Inventory(BaseModel):
     is_encrypted: bool | None = None
     passcode_set: bool | None = None
     is_rooted: bool | None = None
-    logged_in_user: str | None = Field(default=None, max_length=255)
-    last_boot_at: datetime | None = None
+    logged_in_user: str | None = None
+    last_boot_at: str | None = None  # parsed leniently below, never strictly
     installed_apps: list[dict] | None = None
 
 
@@ -66,9 +66,30 @@ class CheckinIn(BaseModel):
     command_results: list[dict] = []  # [{id, status: succeeded|failed, result}]
 
 
+def _parse_dt(value) -> datetime | None:
+    """Read a timestamp an agent sent as text, or give up quietly.
+
+    A device reporting one unreadable field must not cost us the whole check-in:
+    rejecting the payload would drop its inventory *and* its last-seen time, so the
+    machine would sit there looking permanently offline.
+    """
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def _apply_inventory(device: Device, inv: Inventory, request: Request):
     data = inv.model_dump(exclude_none=True)
     apps = data.pop("installed_apps", None)
+    boot = _parse_dt(data.pop("last_boot_at", None))
+    if boot:
+        device.last_boot_at = boot
     extra = {k: v for k, v in data.items() if k not in INVENTORY_FIELDS}
     for k in INVENTORY_FIELDS & data.keys():
         val = data[k]

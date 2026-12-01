@@ -361,3 +361,30 @@ def test_dashboard_encryption_alert_can_actually_fire(client, su):
     auth = {"Authorization": f"Device {dev['device_id']}:{dev['device_secret']}"}
     client.post("/api/agent/checkin", headers=auth, json={"inventory": {"is_encrypted": True}})
     assert client.get(f"/api/devices/{dev['device_id']}", headers=su).json()["is_encrypted"] is True
+
+
+def test_one_bad_field_never_costs_a_whole_checkin(client, su):
+    """A device reporting an unreadable timestamp must still check in.
+
+    Rejecting the payload would drop its inventory *and* its last-seen time, so the
+    machine would look permanently offline while retrying every few minutes.
+    """
+    t = client.post("/api/enrollment/tokens", headers=su, json={"name": "robust"}).json()
+    dev = client.post("/api/agent/enroll", json={"token": t["token"], "platform": "windows",
+                                                 "inventory": {"hardware_id": "robust-pc"}}).json()
+    auth = {"Authorization": f"Device {dev['device_id']}:{dev['device_secret']}"}
+
+    for bad in ["", "not-a-date", "12/1/2026 6:24:28 PM", "\u200e01/12/2026", "0000"]:
+        r = client.post("/api/agent/checkin", headers=auth,
+                        json={"inventory": {"last_boot_at": bad, "cpu": "Intel i7"}})
+        assert r.status_code == 200, f"{bad!r} broke the check-in: {r.text}"
+
+    # The good fields in that same payload still landed.
+    d = client.get(f"/api/devices/{dev['device_id']}", headers=su).json()
+    assert d["cpu"] == "Intel i7" and d["last_boot_at"] is None and d["online"]
+
+    # And a timestamp we *can* read is stored, with or without a timezone.
+    for good in ["2026-11-30T08:15:00+00:00", "2026-11-30T08:15:00Z", "2026-11-30T08:15:00"]:
+        client.post("/api/agent/checkin", headers=auth, json={"inventory": {"last_boot_at": good}})
+        assert client.get(f"/api/devices/{dev['device_id']}",
+                          headers=su).json()["last_boot_at"].startswith("2026-11-30T08:15:00")
