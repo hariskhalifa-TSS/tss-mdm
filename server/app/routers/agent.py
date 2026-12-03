@@ -192,9 +192,13 @@ def checkin(body: CheckinIn, request: Request, db: Session = Depends(get_db),
     for c in pending:
         c.status = "sent"
     db.commit()
+    from ..main import agent_build  # imported here to avoid a circular import at module load
+    build = agent_build()
     return {"commands": [{"id": c.id, "command": c.command, "payload": c.payload} for c in pending],
             "checkin_interval_seconds": settings.CHECKIN_INTERVAL_SECONDS,
-            "latest_agent_version": settings.AGENT_VERSION}
+            "latest_agent_version": build["version"],
+            "agent_sha256": build["sha256"],
+            "agent_url": f"{settings.PUBLIC_URL}/downloads/TSS-MDM-Agent.exe"}
 
 
 class EventIn(BaseModel):

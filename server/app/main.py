@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from contextlib import asynccontextmanager
 
@@ -18,6 +19,7 @@ STATIC = BASE_DIR / "app" / "static"
 # as an alias so anything already pointing at the old name keeps working.
 AGENT_EXE = "rust/dist/tss-agent.exe"
 DOWNLOADS = {"TSS-MDM-Agent.exe": AGENT_EXE, "tss-agent.exe": AGENT_EXE}
+_AGENT_BUILD: dict = {}
 
 
 def bootstrap_super_admin():
@@ -129,6 +131,26 @@ for r in (auth.router, users.router, devices.router, enrollment.router, agent.ro
 @app.get("/api/health")
 def health():
     return {"status": "ok", "app": settings.APP_NAME, "version": app.version}
+
+
+def agent_build() -> dict:
+    """Version + SHA-256 of the agent we ship, so agents can verify what they download.
+
+    Hashing 700 KB on every check-in would be silly, so the result is cached and
+    recomputed only when the file changes on disk (CI commits a new one).
+    """
+    path = settings.AGENTS_DIR / AGENT_EXE
+    if not path.exists():
+        return {"version": settings.AGENT_VERSION, "sha256": ""}
+    stamp = path.stat().st_mtime_ns
+    cached = _AGENT_BUILD.get("stamp")
+    if cached != stamp:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        _AGENT_BUILD.update(stamp=stamp, sha256=digest.hexdigest())
+    return {"version": settings.AGENT_VERSION, "sha256": _AGENT_BUILD["sha256"]}
 
 
 @app.get("/downloads/{name}")

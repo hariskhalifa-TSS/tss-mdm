@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 mod gui;
 #[cfg(windows)]
 mod shutdown;
+mod update;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SERVER: &str = "https://tss-mdm-production.up.railway.app";

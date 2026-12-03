@@ -18,9 +18,11 @@ from ..serializers import device_out, group_out, iso
 router = APIRouter(prefix="/api", tags=["devices"])
 
 # Commands the queue accepts today. Agents report "unsupported" for ones they can't run.
-ALLOWED_COMMANDS = {"refresh_inventory", "send_message", "lock", "reboot", "shutdown", "run_script"}
+ALLOWED_COMMANDS = {"refresh_inventory", "send_message", "lock", "reboot", "shutdown", "run_script", "wipe"}
 # Powerful/destructive actions that require admin role (not just technician).
 SENSITIVE_COMMANDS = {"reboot", "shutdown", "run_script"}
+# A tier above sensitive: unrecoverable, and aimed at a machine nobody can see.
+SUPER_ADMIN_COMMANDS = {"wipe"}
 
 
 def power_state(events) -> str:
@@ -149,18 +151,39 @@ def update_device(device_id: str, body: DeviceUpdate, request: Request, db: Sess
 def queue_command(device_id: str, body: CommandIn, request: Request, db: Session = Depends(get_db),
                   me: AdminUser = Depends(require_role("technician"))):
     d = _device(db, device_id)
-    if d.status != "active":
+    if d.status == "retired":
         raise HTTPException(400, "Device is retired")
+    if d.status == "wipe_requested" and body.command != "refresh_inventory":
+        raise HTTPException(400, "A wipe is already queued for this device")
     if body.command not in ALLOWED_COMMANDS:
         raise HTTPException(400, f"Command must be one of {sorted(ALLOWED_COMMANDS)}")
     if body.command in SENSITIVE_COMMANDS and ROLES.index(me.role) < ROLES.index("admin"):
         raise HTTPException(403, f"'{body.command}' requires admin role")
+    if body.command in SUPER_ADMIN_COMMANDS and me.role != "super_admin":
+        raise HTTPException(403, f"'{body.command}' requires super admin")
     if body.command == "run_script" and not str(body.payload.get("script", "")).strip():
         raise HTTPException(400, "run_script requires a non-empty 'script'")
-    c = DeviceCommand(device_id=d.id, command=body.command, payload=body.payload, created_by=me.email)
+
+    payload = dict(body.payload)
+    if body.command == "wipe":
+        # Typing the name is the safeguard. A yes/no box is too easy to click on the
+        # wrong row, and this one cannot be undone.
+        if str(payload.get("confirm_device_name", "")).strip() != d.name:
+            raise HTTPException(400, "To wipe a device, confirm_device_name must match the device name exactly")
+        # The agent re-checks this against its own id before erasing anything, so a bug
+        # in any future fan-out cannot erase a machine the admin never named.
+        payload["device_id"] = d.id
+
+    c = DeviceCommand(device_id=d.id, command=body.command, payload=payload, created_by=me.email)
     db.add(c)
     db.flush()
+    # Recorded before the commit, so who asked survives even if the device never
+    # reports back — which, for a wipe, is the likely outcome.
     audit(db, request, me.email, "device.command_queued", "device", d.id, command=body.command)
+    if body.command == "wipe":
+        d.status = "wipe_requested"
+        db.add(DeviceEvent(device_id=d.id, event="wipe_requested", detail=f"by {me.email}"))
+        audit(db, request, me.email, "device.wipe_requested", "device", d.id, name=d.name)
     db.commit()
     return {"id": c.id, "status": c.status}
 
