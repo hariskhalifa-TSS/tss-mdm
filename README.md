@@ -1,6 +1,6 @@
 # TSS MDM
 
-In-house Mobile Device Management for The Souled Store. Phase 1 ships the admin console, Super Admin & RBAC, device enrollment, and inventory. See **[docs/PLAN.md](docs/PLAN.md)** for the roadmap.
+In-house Mobile Device Management for The Souled Store. Full product requirements, current status and roadmap: **[docs/PRD.md](docs/PRD.md)**. Original architecture notes: [docs/PLAN.md](docs/PLAN.md).
 
 ```
 server/            FastAPI backend + web console (server/app/static)
