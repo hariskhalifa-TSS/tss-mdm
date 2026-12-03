@@ -89,7 +89,7 @@ class Device(Base):
     ownership: Mapped[str] = mapped_column(String(20), default="corporate")
     assigned_user: Mapped[str | None] = mapped_column(String(255), nullable=True)
     group_id: Mapped[int | None] = mapped_column(ForeignKey("device_groups.id", ondelete="SET NULL"), nullable=True)
-    status: Mapped[str] = mapped_column(String(20), default="active")  # active | retired
+    status: Mapped[str] = mapped_column(String(20), default="active")  # active | wipe_requested | retired
     enrollment_token_id: Mapped[int | None] = mapped_column(ForeignKey("enrollment_tokens.id", ondelete="SET NULL"), nullable=True)
     enrolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -108,6 +108,8 @@ class Device(Base):
     is_encrypted: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     passcode_set: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     is_rooted: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    logged_in_user: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    last_boot_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     installed_apps: Mapped[list] = mapped_column(JSON, default=list)
     extra: Mapped[dict] = mapped_column(JSON, default=dict)
     notes: Mapped[str] = mapped_column(Text, default="")
@@ -126,6 +128,21 @@ class DeviceCommand(Base):
     created_by: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+# What a device did, as opposed to what an admin did to it (that is AuditLog).
+# `startup` with no `shutdown` before it is how an unclean power-off shows up.
+DEVICE_EVENTS = ["enrolled", "startup", "shutdown", "restart", "logoff",
+                 "wipe_requested", "wipe_started"]
+
+
+class DeviceEvent(Base):
+    __tablename__ = "device_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"), index=True)
+    event: Mapped[str] = mapped_column(String(32))
+    detail: Mapped[str] = mapped_column(String(255), default="")
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
 class AuditLog(Base):

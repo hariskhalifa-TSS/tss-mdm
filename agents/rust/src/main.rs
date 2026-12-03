@@ -19,11 +19,16 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod gui;
+#[cfg(windows)]
+mod shutdown;
+mod update;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SERVER: &str = "https://tss-mdm-production.up.railway.app";
 const INVENTORY_EVERY: Duration = Duration::from_secs(300); // full inventory at most every 5 min
 const LONGPOLL_WAIT: u32 = 25; // seconds the server holds a check-in open
+const APPS_EVERY: Duration = Duration::from_secs(6 * 3600); // the app list barely changes
+const SHUTDOWN_BEACON_TIMEOUT: u64 = 3; // Windows kills us a few seconds after WM_ENDSESSION
 const TASK_NAME: &str = "TSS MDM Agent";
 
 /// The MDM server this build talks to. Set MDM_SERVER_URL at build time to change it.
@@ -70,7 +75,7 @@ pub fn normalize_key(raw: &str) -> Option<String> {
 }
 
 // ---------------- config ----------------
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Conf {
     server: String,
     device_id: String,
@@ -128,7 +133,7 @@ fn collect_hw_facts() -> HwFacts {
               $c=Get-CimInstance Win32_ComputerSystem;\
               $b=Get-CimInstance Win32_BIOS;\
               Write-Output \"$($p.UUID)|$($b.SerialNumber)|$($c.Manufacturer)|$($c.Model)\"";
-    let (_, out) = run("powershell.exe",
+    let out = run_out("powershell.exe",
         &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps]);
     let parts: Vec<String> = out.trim().split('|').map(|s| s.trim().to_string()).collect();
     let get = |i: usize| parts.get(i).cloned().unwrap_or_default();
@@ -136,7 +141,7 @@ fn collect_hw_facts() -> HwFacts {
     let mut hardware_id = get(0);
     if !usable_id(&hardware_id) {
         // Fall back to the Windows machine GUID, which is always present.
-        let (_, reg) = run("reg.exe",
+        let reg = run_out("reg.exe",
             &["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"]);
         hardware_id = reg
             .lines()
@@ -150,7 +155,7 @@ fn collect_hw_facts() -> HwFacts {
 
 #[cfg(target_os = "macos")]
 fn collect_hw_facts() -> HwFacts {
-    let (_, out) = run("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"]);
+    let out = run_out("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"]);
     let field = |key: &str| -> String {
         out.lines()
             .find(|l| l.contains(key))
@@ -158,7 +163,7 @@ fn collect_hw_facts() -> HwFacts {
             .map(|v| v.trim().trim_matches('"').to_string())
             .unwrap_or_default()
     };
-    let (_, model) = run("sysctl", &["-n", "hw.model"]);
+    let model = run_out("sysctl", &["-n", "hw.model"]);
     let uuid = field("IOPlatformUUID");
     let serial = field("IOPlatformSerialNumber");
     HwFacts {
@@ -184,8 +189,86 @@ fn collect_hw_facts() -> HwFacts {
     }
 }
 
+/// Facts that change while the machine is running, re-read on each full inventory.
+#[derive(Default)]
+pub struct LiveFacts {
+    logged_in_user: String,
+    last_boot_at: String,
+    is_encrypted: Option<bool>,
+    mac_address: String,
+    wifi_ssid: String,
+}
+
+#[cfg(windows)]
+fn collect_live_facts() -> LiveFacts {
+    // One PowerShell round-trip for all of it; pipe-delimited to avoid parsing JSON here.
+    let ps = r#"$ErrorActionPreference='SilentlyContinue'
+$cs=Get-CimInstance Win32_ComputerSystem
+$os=Get-CimInstance Win32_OperatingSystem
+$enc=''
+$bv=Get-BitLockerVolume -MountPoint $env:SystemDrive
+if($bv){ if($bv.ProtectionStatus -eq 'On'){$enc='1'}else{$enc='0'} }
+elseif((manage-bde -status $env:SystemDrive) -match 'Protection On'){ $enc='1' }
+$nic=Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and -not $_.Virtual} | Select-Object -First 1
+$ssid=(netsh wlan show interfaces | Select-String '^\s*SSID\s*:\s*(.+)$').Matches.Groups[1].Value
+Write-Output "$($cs.UserName)|$($os.LastBootUpTime.ToUniversalTime().ToString('o'))|$enc|$($nic.MacAddress)|$ssid""#;
+    let out = run_out("powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps]);
+    let f: Vec<String> = out.trim().split('|').map(|x| x.trim().to_string()).collect();
+    let get = |i: usize| f.get(i).cloned().unwrap_or_default();
+    LiveFacts {
+        logged_in_user: get(0),
+        last_boot_at: get(1),
+        is_encrypted: match get(2).as_str() { "1" => Some(true), "0" => Some(false), _ => None },
+        mac_address: get(3).replace('-', ":"),
+        wifi_ssid: get(4),
+    }
+}
+
+#[cfg(not(windows))]
+fn collect_live_facts() -> LiveFacts {
+    let user = run_out("sh", &["-c", "stat -f%Su /dev/console 2>/dev/null || who | head -1 | cut -d' ' -f1"]);
+    LiveFacts { logged_in_user: user.trim().to_string(), ..Default::default() }
+}
+
+/// Installed software. Read from the uninstall registry keys rather than
+/// Win32_Product, which is slow and can trigger MSI self-repair on every query.
+#[cfg(windows)]
+fn collect_apps() -> Option<Value> {
+    let ps = r#"$ErrorActionPreference='SilentlyContinue'
+$keys='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+      'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+Get-ItemProperty $keys | Where-Object {$_.DisplayName -and -not $_.SystemComponent} |
+  Select-Object @{n='name';e={$_.DisplayName}},@{n='version';e={[string]$_.DisplayVersion}},
+                @{n='publisher';e={[string]$_.Publisher}} |
+  Sort-Object name -Unique | Select-Object -First 400 | ConvertTo-Json -Compress"#;
+    let out = run_out("powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps]);
+    match serde_json::from_str::<Value>(out.trim()) {
+        // A single installed app comes back as an object, not an array.
+        Ok(v) if v.is_array() => Some(v),
+        Ok(v) if v.is_object() => Some(json!([v])),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn collect_apps() -> Option<Value> {
+    None
+}
+
+/// `YYYY-MM-DDT...` and nothing stranger.
+fn looks_like_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 19
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+}
+
 // ---------------- inventory ----------------
-fn collect_inventory(full: bool) -> Value {
+fn collect_inventory(full: bool, with_apps: bool) -> Value {
     let mut inv = json!({ "agent_version": format!("{}-rust", VERSION) });
     // Hostname and hardware id are cheap and cached; always send them. hardware_id in
     // particular must be on every enrollment or the server can't recognise the device.
@@ -223,6 +306,30 @@ fn collect_inventory(full: bool) -> Value {
         inv["model"] = json!(hw.model);
     }
     inv["platform_arch"] = json!(std::env::consts::ARCH);
+
+    let live = collect_live_facts();
+    if !live.logged_in_user.is_empty() {
+        inv["logged_in_user"] = json!(live.logged_in_user);
+    }
+    // Belt and braces with the server's lenient parsing: don't put something on the
+    // wire that isn't at least shaped like an ISO timestamp.
+    if looks_like_timestamp(&live.last_boot_at) {
+        inv["last_boot_at"] = json!(live.last_boot_at);
+    }
+    if let Some(enc) = live.is_encrypted {
+        inv["is_encrypted"] = json!(enc);
+    }
+    if !live.mac_address.is_empty() {
+        inv["mac_address"] = json!(live.mac_address);
+    }
+    if !live.wifi_ssid.is_empty() {
+        inv["wifi_ssid"] = json!(live.wifi_ssid);
+    }
+    if with_apps {
+        if let Some(apps) = collect_apps() {
+            inv["installed_apps"] = apps;
+        }
+    }
     inv
 }
 
@@ -272,7 +379,7 @@ fn friendly_error(e: ureq::Error) -> String {
 
 fn enroll(server: &str, key: &str) -> Result<Conf, String> {
     let url = format!("{}/api/agent/enroll", server.trim_end_matches('/'));
-    let body = json!({ "token": key, "platform": platform(), "inventory": collect_inventory(true) });
+    let body = json!({ "token": key, "platform": platform(), "inventory": collect_inventory(true, true) });
     let resp = http()
         .post(&url)
         .timeout(Duration::from_secs(60))
@@ -308,6 +415,32 @@ fn checkin(conf: &Conf, inventory: Option<Value>, results: Vec<Value>) -> Result
     }
 }
 
+/// Tell the server something happened to this device. Best effort by design: the
+/// shutdown beacon has about three seconds before Windows kills the process, and a
+/// missed beacon is recoverable — the next `startup` event with no `shutdown` before
+/// it is how the server spots an unclean power-off.
+fn post_event(conf: &Conf, event: &str, detail: &str, timeout_secs: u64) -> bool {
+    let url = format!("{}/api/agent/event", conf.server);
+    let auth = format!("Device {}:{}", conf.device_id, conf.device_secret);
+    http()
+        .post(&url)
+        .set("Authorization", &auth)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send_json(json!({ "event": event, "detail": detail }))
+        .is_ok()
+}
+
+/// The running service's credentials, so the shutdown handler thread can reach the
+/// server without re-reading config at the worst possible moment.
+static RUNNING_CONF: OnceLock<Conf> = OnceLock::new();
+
+/// Called from the Windows shutdown handler. Must return fast.
+pub fn report_power_off(kind: &str) {
+    if let Some(conf) = RUNNING_CONF.get() {
+        post_event(conf, kind, "reported by agent", SHUTDOWN_BEACON_TIMEOUT);
+    }
+}
+
 // ---------------- command execution ----------------
 fn run(cmd: &str, args: &[&str]) -> (bool, String) {
     let mut c = Command::new(cmd);
@@ -325,6 +458,21 @@ fn run(cmd: &str, args: &[&str]) -> (bool, String) {
         }
         Err(e) => (false, format!("{e}")),
     }
+}
+
+/// Like `run`, but stdout only. The collectors below parse their output positionally
+/// or as JSON, and a single stray warning on stderr would corrupt that silently.
+fn run_out(cmd: &str, args: &[&str]) -> String {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
 }
 
 fn execute(cmd: &Value) -> Value {
@@ -395,19 +543,30 @@ fn execute(cmd: &Value) -> Value {
 
 // ---------------- background service loop ----------------
 fn run_loop(conf: Conf) {
+    let _ = RUNNING_CONF.set(conf.clone());
+    #[cfg(windows)]
+    shutdown::watch();
+    // Announce that this machine is up. A startup with no shutdown before it tells the
+    // server the last power-off was unclean.
+    post_event(&conf, "startup", &format!("agent {VERSION}"), 10);
+
     let mut results: Vec<Value> = Vec::new();
-    let mut last_inventory = Instant::now()
-        .checked_sub(INVENTORY_EVERY)
-        .unwrap_or_else(Instant::now); // send inventory on first poll
+    let long_ago = |d: Duration| Instant::now().checked_sub(d).unwrap_or_else(Instant::now);
+    let mut last_inventory = long_ago(INVENTORY_EVERY); // send inventory on first poll
+    let mut last_apps = long_ago(APPS_EVERY);
     let mut send_full_next = true;
 
     loop {
         let inv = if send_full_next || last_inventory.elapsed() >= INVENTORY_EVERY {
             send_full_next = false;
             last_inventory = Instant::now();
-            Some(collect_inventory(true))
+            let with_apps = last_apps.elapsed() >= APPS_EVERY;
+            if with_apps {
+                last_apps = Instant::now();
+            }
+            Some(collect_inventory(true, with_apps))
         } else {
-            Some(collect_inventory(false)) // tiny heartbeat (hostname + id + version)
+            Some(collect_inventory(false, false)) // tiny heartbeat (hostname + id + version)
         };
 
         match checkin(&conf, inv, std::mem::take(&mut results)) {
@@ -416,6 +575,7 @@ fn run_loop(conf: Conf) {
                     for c in cmds {
                         if c["command"] == "refresh_inventory" {
                             send_full_next = true;
+                            last_apps = long_ago(APPS_EVERY); // an explicit refresh re-reads apps too
                         }
                         results.push(execute(c));
                     }
@@ -604,7 +764,7 @@ fn main() {
         attach_console();
         match load_conf() {
             Some(conf) => {
-                let r = checkin(&conf, Some(collect_inventory(true)), vec![]);
+                let r = checkin(&conf, Some(collect_inventory(true, true)), vec![]);
                 println!("check-in: {}", if r.is_ok() { "ok" } else { "failed" });
             }
             None => println!("not enrolled"),

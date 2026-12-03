@@ -64,6 +64,26 @@ MDM_SERVER_URL=https://mdm.thesouledstore.com cargo build --release --manifest-p
 Change `MDM_SERVER_URL` in `.github/workflows/build-windows-agent.yml` (or pass it when running
 the workflow manually) if the server moves. The build fails if the exe doesn't point where you asked.
 
+## What the agent reports
+
+Every check-in sends hostname and hardware id. A fuller inventory goes up every 5 minutes:
+OS, CPU, memory, disk, serial/manufacturer/model, the signed-in user, last boot time,
+BitLocker status, MAC address and Wi-Fi SSID. Installed software is read from the uninstall
+registry keys (not `Win32_Product`, which is slow and can trigger MSI repair) every 6 hours,
+or immediately on **Refresh inventory**.
+
+## Power events
+
+The agent tells the server when a machine goes down, instead of the console having to guess
+from silence. On Windows it holds a hidden top-level window and answers `WM_ENDSESSION`,
+posting a `shutdown` (or `logoff`) beacon before the process is killed. On start it posts
+`startup`.
+
+That pairing is what makes the record trustworthy: **a `startup` with no `shutdown` before it
+means the machine lost power or crashed**, and the device's Events tab flags it as such. The
+device page shows *Powered on* / *Shut down* from these events, separately from the
+*Online* / *Offline* badge, which only reflects check-in freshness.
+
 ## Roles
 
 | Role | Can |

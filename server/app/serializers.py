@@ -53,6 +53,6 @@ def device_out(d: Device, full: bool = False) -> dict:
             "mac_address": d.mac_address, "wifi_ssid": d.wifi_ssid, "latitude": d.latitude,
             "longitude": d.longitude, "is_encrypted": d.is_encrypted, "passcode_set": d.passcode_set,
             "is_rooted": d.is_rooted, "installed_apps": d.installed_apps or [], "extra": d.extra or {},
-            "notes": d.notes,
+            "notes": d.notes, "logged_in_user": d.logged_in_user, "last_boot_at": iso(d.last_boot_at),
         })
     return out

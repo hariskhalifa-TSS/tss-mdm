@@ -1,5 +1,6 @@
 """Endpoints called by device agents (not by admins)."""
 import time
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -9,7 +10,8 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..db import get_db
 from ..enroll_key import normalize_key
-from ..models import PLATFORMS, Device, DeviceCommand, EnrollmentToken, utcnow
+from ..models import (DEVICE_EVENTS, PLATFORMS, Device, DeviceCommand, DeviceEvent,
+                      EnrollmentToken, utcnow)
 from ..security import (audit, clear_enroll_failures, client_ip, enroll_attempts_exceeded,
                         get_current_device, hash_secret, new_device_secret, record_enroll_failure)
 
@@ -20,6 +22,7 @@ INVENTORY_FIELDS = {
     "name", "os_version", "manufacturer", "model", "serial_number", "hardware_id", "imei", "agent_version",
     "battery_level", "is_charging", "storage_total_gb", "storage_free_gb", "ram_total_gb", "cpu", "ip_address",
     "mac_address", "wifi_ssid", "latitude", "longitude", "is_encrypted", "passcode_set", "is_rooted",
+    "logged_in_user",
 }
 
 
@@ -47,6 +50,8 @@ class Inventory(BaseModel):
     is_encrypted: bool | None = None
     passcode_set: bool | None = None
     is_rooted: bool | None = None
+    logged_in_user: str | None = None
+    last_boot_at: str | None = None  # parsed leniently below, never strictly
     installed_apps: list[dict] | None = None
 
 
@@ -61,9 +66,30 @@ class CheckinIn(BaseModel):
     command_results: list[dict] = []  # [{id, status: succeeded|failed, result}]
 
 
+def _parse_dt(value) -> datetime | None:
+    """Read a timestamp an agent sent as text, or give up quietly.
+
+    A device reporting one unreadable field must not cost us the whole check-in:
+    rejecting the payload would drop its inventory *and* its last-seen time, so the
+    machine would sit there looking permanently offline.
+    """
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def _apply_inventory(device: Device, inv: Inventory, request: Request):
     data = inv.model_dump(exclude_none=True)
     apps = data.pop("installed_apps", None)
+    boot = _parse_dt(data.pop("last_boot_at", None))
+    if boot:
+        device.last_boot_at = boot
     extra = {k: v for k, v in data.items() if k not in INVENTORY_FIELDS}
     for k in INVENTORY_FIELDS & data.keys():
         val = data[k]
@@ -123,6 +149,7 @@ def enroll(body: EnrollIn, request: Request, db: Session = Depends(get_db)):
     _apply_inventory(device, inv, request)
     t.uses += 1
     db.flush()
+    db.add(DeviceEvent(device_id=device.id, event="enrolled", detail=f"via key {t.name}"))
     audit(db, request, f"device:{device.id}", action, "device", device.id, token=t.name, platform=platform)
     db.commit()
     return {"device_id": device.id, "device_secret": secret,
@@ -165,6 +192,32 @@ def checkin(body: CheckinIn, request: Request, db: Session = Depends(get_db),
     for c in pending:
         c.status = "sent"
     db.commit()
+    from ..main import agent_build  # imported here to avoid a circular import at module load
+    build = agent_build()
     return {"commands": [{"id": c.id, "command": c.command, "payload": c.payload} for c in pending],
             "checkin_interval_seconds": settings.CHECKIN_INTERVAL_SECONDS,
-            "latest_agent_version": settings.AGENT_VERSION}
+            "latest_agent_version": build["version"],
+            "agent_sha256": build["sha256"],
+            "agent_url": f"{settings.PUBLIC_URL}/downloads/TSS-MDM-Agent.exe"}
+
+
+class EventIn(BaseModel):
+    event: str
+    detail: str = ""
+
+
+@router.post("/event", status_code=201)
+def device_event(body: EventIn, request: Request, db: Session = Depends(get_db),
+                 device: Device = Depends(get_current_device)):
+    """A device telling us something happened to it — notably that it is shutting down.
+
+    Deliberately minimal: the agent calls this from Windows' shutdown handler, where it
+    has roughly three seconds before the process is killed, so there is no inventory
+    round-trip and nothing to wait on.
+    """
+    if body.event not in DEVICE_EVENTS:
+        raise HTTPException(400, f"event must be one of {DEVICE_EVENTS}")
+    db.add(DeviceEvent(device_id=device.id, event=body.event, detail=body.detail[:255]))
+    device.last_seen_at = utcnow()
+    db.commit()
+    return {"recorded": body.event}
