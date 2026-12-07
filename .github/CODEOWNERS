@@ -1,0 +1,11 @@
+# Every file in this repository is owned by Kashif.
+#
+# On its own this file does nothing. It takes effect only when main's branch
+# protection has "Require review from Code Owners" switched on — at which point a
+# pull request cannot merge without an approving review from @tss-kashifkhan
+# specifically, rather than from anyone who happens to have write access.
+#
+# Keep the pattern as `*`. A narrower pattern leaves the unmatched paths
+# approvable by anyone.
+
+*       @tss-kashifkhan
