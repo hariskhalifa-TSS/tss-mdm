@@ -52,7 +52,11 @@ def device_out(d: Device, full: bool = False) -> dict:
             "is_charging": d.is_charging, "ram_total_gb": d.ram_total_gb, "cpu": d.cpu,
             "mac_address": d.mac_address, "wifi_ssid": d.wifi_ssid, "latitude": d.latitude,
             "longitude": d.longitude, "is_encrypted": d.is_encrypted, "passcode_set": d.passcode_set,
-            "is_rooted": d.is_rooted, "installed_apps": d.installed_apps or [], "extra": d.extra or {},
+            "is_rooted": d.is_rooted, "antivirus_enabled": d.antivirus_enabled,
+            "antivirus_name": d.antivirus_name,
+            "antivirus_signature_age_days": d.antivirus_signature_age_days,
+            "firewall_enabled": d.firewall_enabled,
+            "installed_apps": d.installed_apps or [], "extra": d.extra or {},
             "notes": d.notes, "logged_in_user": d.logged_in_user, "last_boot_at": iso(d.last_boot_at),
         })
     return out

@@ -22,7 +22,8 @@ INVENTORY_FIELDS = {
     "name", "os_version", "manufacturer", "model", "serial_number", "hardware_id", "imei", "agent_version",
     "battery_level", "is_charging", "storage_total_gb", "storage_free_gb", "ram_total_gb", "cpu", "ip_address",
     "mac_address", "wifi_ssid", "latitude", "longitude", "is_encrypted", "passcode_set", "is_rooted",
-    "logged_in_user",
+    "logged_in_user", "antivirus_enabled", "antivirus_name",
+    "antivirus_signature_age_days", "firewall_enabled",
 }
 
 
@@ -50,6 +51,10 @@ class Inventory(BaseModel):
     is_encrypted: bool | None = None
     passcode_set: bool | None = None
     is_rooted: bool | None = None
+    antivirus_enabled: bool | None = None
+    antivirus_name: str | None = None
+    antivirus_signature_age_days: float | None = Field(default=None, ge=0)
+    firewall_enabled: bool | None = None
     logged_in_user: str | None = None
     last_boot_at: str | None = None  # parsed leniently below, never strictly
     installed_apps: list[dict] | None = None

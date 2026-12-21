@@ -197,6 +197,10 @@ pub struct LiveFacts {
     is_encrypted: Option<bool>,
     mac_address: String,
     wifi_ssid: String,
+    antivirus_enabled: Option<bool>,
+    antivirus_name: String,
+    antivirus_signature_age_days: Option<f64>,
+    firewall_enabled: Option<bool>,
 }
 
 #[cfg(windows)]
@@ -211,7 +215,17 @@ if($bv){ if($bv.ProtectionStatus -eq 'On'){$enc='1'}else{$enc='0'} }
 elseif((manage-bde -status $env:SystemDrive) -match 'Protection On'){ $enc='1' }
 $nic=Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and -not $_.Virtual} | Select-Object -First 1
 $ssid=(netsh wlan show interfaces | Select-String '^\s*SSID\s*:\s*(.+)$').Matches.Groups[1].Value
-Write-Output "$($cs.UserName)|$($os.LastBootUpTime.ToUniversalTime().ToString('o'))|$enc|$($nic.MacAddress)|$ssid""#;
+$av=''; $avname=''; $sig=''
+$mp=Get-MpComputerStatus
+if($mp){
+  if($mp.RealTimeProtectionEnabled){$av='1'}else{$av='0'}
+  $avname='Microsoft Defender'
+  $sig=[int]$mp.AntivirusSignatureAge
+}
+$fw=''
+$fp=Get-NetFirewallProfile
+if($fp){ if(@($fp | Where-Object {-not $_.Enabled}).Count -eq 0){$fw='1'}else{$fw='0'} }
+Write-Output "$($cs.UserName)|$($os.LastBootUpTime.ToUniversalTime().ToString('o'))|$enc|$($nic.MacAddress)|$ssid|$av|$avname|$sig|$fw""#;
     let out = run_out("powershell.exe",
         &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps]);
     let f: Vec<String> = out.trim().split('|').map(|x| x.trim().to_string()).collect();
@@ -219,9 +233,13 @@ Write-Output "$($cs.UserName)|$($os.LastBootUpTime.ToUniversalTime().ToString('o
     LiveFacts {
         logged_in_user: get(0),
         last_boot_at: get(1),
-        is_encrypted: match get(2).as_str() { "1" => Some(true), "0" => Some(false), _ => None },
+        is_encrypted: tri(&get(2)),
         mac_address: get(3).replace('-', ":"),
         wifi_ssid: get(4),
+        antivirus_enabled: tri(&get(5)),
+        antivirus_name: get(6),
+        antivirus_signature_age_days: get(7).parse().ok(),
+        firewall_enabled: tri(&get(8)),
     }
 }
 
@@ -255,6 +273,17 @@ Get-ItemProperty $keys | Where-Object {$_.DisplayName -and -not $_.SystemCompone
 #[cfg(not(windows))]
 fn collect_apps() -> Option<Value> {
     None
+}
+
+/// "1" / "0" from the PowerShell block; anything else means "we couldn't tell",
+/// which must stay distinct from "no".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tri(s: &str) -> Option<bool> {
+    match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
 }
 
 /// `YYYY-MM-DDT...` and nothing stranger.
@@ -324,6 +353,18 @@ fn collect_inventory(full: bool, with_apps: bool) -> Value {
     }
     if !live.wifi_ssid.is_empty() {
         inv["wifi_ssid"] = json!(live.wifi_ssid);
+    }
+    if let Some(av) = live.antivirus_enabled {
+        inv["antivirus_enabled"] = json!(av);
+    }
+    if !live.antivirus_name.is_empty() {
+        inv["antivirus_name"] = json!(live.antivirus_name);
+    }
+    if let Some(age) = live.antivirus_signature_age_days {
+        inv["antivirus_signature_age_days"] = json!(age);
+    }
+    if let Some(fw) = live.firewall_enabled {
+        inv["firewall_enabled"] = json!(fw);
     }
     if with_apps {
         if let Some(apps) = collect_apps() {
