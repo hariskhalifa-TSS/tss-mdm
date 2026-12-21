@@ -120,7 +120,8 @@ def test_enrollment_inventory_and_commands(client, su):
 
     dash = client.get("/api/dashboard", headers=su).json()
     assert dash["total"] == 1 and dash["by_platform"]["android"] == 1
-    assert dash["alerts"] == {"low_battery": 1, "low_storage": 1, "unencrypted": 1}
+    assert dash["alerts"] == {"low_battery": 1, "low_storage": 1, "unencrypted": 1,
+                              "no_antivirus": 0, "firewall_off": 0, "stale_signatures": 0}
 
     # command round-trip
     c = client.post(f"/api/devices/{dev['device_id']}/commands", headers=su, json={"command": "refresh_inventory"}).json()
@@ -388,3 +389,34 @@ def test_one_bad_field_never_costs_a_whole_checkin(client, su):
         client.post("/api/agent/checkin", headers=auth, json={"inventory": {"last_boot_at": good}})
         assert client.get(f"/api/devices/{dev['device_id']}",
                           headers=su).json()["last_boot_at"].startswith("2026-11-30T08:15:00")
+
+
+def test_security_posture_reporting(client, su):
+    """Defender and firewall state reach the device record and the dashboard alerts."""
+    t = client.post("/api/enrollment/tokens", headers=su, json={"name": "posture"}).json()
+    dev = client.post("/api/agent/enroll", json={"token": t["token"], "platform": "windows",
+                                                 "inventory": {"hardware_id": "posture-pc"}}).json()
+    auth = {"Authorization": f"Device {dev['device_id']}:{dev['device_secret']}"}
+
+    # A device that has never reported is "unknown", and must not be counted as unsafe.
+    d = client.get(f"/api/devices/{dev['device_id']}", headers=su).json()
+    assert d["antivirus_enabled"] is None and d["firewall_enabled"] is None
+    alerts = client.get("/api/dashboard", headers=su).json()["alerts"]
+    assert alerts["no_antivirus"] == 0 and alerts["firewall_off"] == 0
+
+    client.post("/api/agent/checkin", headers=auth, json={"inventory": {
+        "antivirus_enabled": False, "antivirus_name": "Microsoft Defender",
+        "antivirus_signature_age_days": 12, "firewall_enabled": False}})
+    d = client.get(f"/api/devices/{dev['device_id']}", headers=su).json()
+    assert d["antivirus_enabled"] is False and d["antivirus_name"] == "Microsoft Defender"
+    assert d["firewall_enabled"] is False
+
+    alerts = client.get("/api/dashboard", headers=su).json()["alerts"]
+    assert alerts["no_antivirus"] == 1 and alerts["firewall_off"] == 1
+    assert alerts["stale_signatures"] == 1
+
+    # Turning protection back on clears the alerts.
+    client.post("/api/agent/checkin", headers=auth, json={"inventory": {
+        "antivirus_enabled": True, "antivirus_signature_age_days": 0, "firewall_enabled": True}})
+    alerts = client.get("/api/dashboard", headers=su).json()["alerts"]
+    assert alerts["no_antivirus"] == 0 and alerts["firewall_off"] == 0

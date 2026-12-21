@@ -150,7 +150,10 @@
         <div class="card"><h2>Attention needed</h2>
           <div class="bars"><div class="bar"><span>Low battery</span><span class="muted small">&lt; 20%</span><b>${d.alerts.low_battery}</b></div>
           <div class="bar"><span>Low storage</span><span class="muted small">&lt; 5 GB free</span><b>${d.alerts.low_storage}</b></div>
-          <div class="bar"><span>Unencrypted</span><span class="muted small">disk / storage</span><b>${d.alerts.unencrypted}</b></div></div>
+          <div class="bar"><span>Unencrypted</span><span class="muted small">disk / storage</span><b>${d.alerts.unencrypted}</b></div>
+          <div class="bar"><span>No antivirus</span><span class="muted small">real-time protection off</span><b>${d.alerts.no_antivirus}</b></div>
+          <div class="bar"><span>Firewall off</span><span class="muted small">one or more profiles</span><b>${d.alerts.firewall_off}</b></div>
+          <div class="bar"><span>Stale signatures</span><span class="muted small">&gt; 7 days old</span><b>${d.alerts.stale_signatures}</b></div></div>
           <p class="muted small">Ownership: ${d.by_ownership.corporate || 0} corporate · ${d.by_ownership.byod || 0} BYOD</p></div></div>
       ${d.total === 0 ? `<div class="card empty" style="margin-top:16px">No devices yet. ${can("technician") ? '<a href="#/enrollment">Create an enrollment key</a> to add your first device.' : ""}</div>` : ""}`;
   }
@@ -218,7 +221,11 @@
         <div class="card"><h2>Network & location</h2><dl class="kv"><dt>IP address</dt><dd class="mono">${esc(d.ip_address || "—")}</dd><dt>Public IP</dt><dd class="mono">${esc(d.extra.public_ip || "—")}</dd>
           <dt>MAC address</dt><dd class="mono">${esc(d.mac_address || "—")}</dd><dt>Wi-Fi</dt><dd>${esc(d.wifi_ssid || "—")}</dd>
           <dt>Location</dt><dd>${d.latitude != null ? `${d.latitude.toFixed(5)}, ${d.longitude.toFixed(5)} · <a target="_blank" rel="noopener" href="https://www.openstreetmap.org/?mlat=${d.latitude}&mlon=${d.longitude}#map=16/${d.latitude}/${d.longitude}">Open map</a>` : "—"}</dd></dl></div>
-        <div class="card"><h2>Security</h2><dl class="kv"><dt>Encrypted</dt><dd>${yesno(d.is_encrypted)}</dd><dt>Passcode set</dt><dd>${yesno(d.passcode_set)}</dd><dt>Rooted / jailbroken</dt><dd>${yesno(d.is_rooted, false)}</dd></dl></div>
+        <div class="card"><h2>Security</h2><dl class="kv"><dt>Encrypted</dt><dd>${yesno(d.is_encrypted)}</dd>
+          <dt>Antivirus</dt><dd>${yesno(d.antivirus_enabled)} ${esc(d.antivirus_name || "")}</dd>
+          <dt>Signatures</dt><dd>${d.antivirus_signature_age_days == null ? "—" : `${Math.round(d.antivirus_signature_age_days)} days old`}</dd>
+          <dt>Firewall</dt><dd>${yesno(d.firewall_enabled)}</dd>
+          <dt>Passcode set</dt><dd>${yesno(d.passcode_set)}</dd><dt>Rooted / jailbroken</dt><dd>${yesno(d.is_rooted, false)}</dd></dl></div>
         ${Object.keys(d.extra).filter((k) => k !== "public_ip").length ? `<div class="card"><h2>Other details</h2><dl class="kv">${Object.entries(d.extra).filter(([k]) => k !== "public_ip").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</dd>`).join("")}</dl></div>` : ""}
       </div></div>
       <div data-pane="apps" class="hidden card">${d.installed_apps.length ? `<input id="appq" placeholder="Search apps" style="margin-bottom:10px"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Version</th><th>Identifier / publisher</th></tr></thead><tbody id="apps">${d.installed_apps.map((a) => `<tr><td>${esc(a.name)}</td><td>${esc(a.version || "")}</td><td class="muted">${esc(a.id || a.publisher || "")}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">The agent hasn\'t reported installed apps.</div>'}</div>

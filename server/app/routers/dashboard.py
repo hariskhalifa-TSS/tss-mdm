@@ -24,6 +24,14 @@ def dashboard(db: Session = Depends(get_db), _=Depends(require_role("viewer"))):
     low_battery = db.scalar(select(func.count()).select_from(active).where(active.c.battery_level < 20))
     low_storage = db.scalar(select(func.count()).select_from(active).where(active.c.storage_free_gb < 5))
     unencrypted = db.scalar(select(func.count()).select_from(active).where(active.c.is_encrypted.is_(False)))
+    # .is_(False) on purpose: a device that has never reported is NULL, and "we don't
+    # know" must not be counted as "unprotected" — that would make the alert noise.
+    no_antivirus = db.scalar(select(func.count()).select_from(active)
+                             .where(active.c.antivirus_enabled.is_(False)))
+    firewall_off = db.scalar(select(func.count()).select_from(active)
+                             .where(active.c.firewall_enabled.is_(False)))
+    stale_signatures = db.scalar(select(func.count()).select_from(active)
+                                 .where(active.c.antivirus_signature_age_days > 7))
     retired = db.scalar(select(func.count()).select_from(Device).where(Device.status == "retired"))
 
     # enrollments per day, last 14 days
@@ -36,7 +44,9 @@ def dashboard(db: Session = Depends(get_db), _=Depends(require_role("viewer"))):
     return {
         "total": total, "online": online, "offline": total - online, "retired": retired,
         "by_platform": by_platform, "by_ownership": by_ownership,
-        "alerts": {"low_battery": low_battery, "low_storage": low_storage, "unencrypted": unencrypted},
+        "alerts": {"low_battery": low_battery, "low_storage": low_storage,
+                   "unencrypted": unencrypted, "no_antivirus": no_antivirus,
+                   "firewall_off": firewall_off, "stale_signatures": stale_signatures},
         "enrollments_14d": [{"date": k, "count": v} for k, v in days.items()],
     }
 
